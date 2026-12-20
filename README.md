@@ -27,6 +27,13 @@ is copied (freshly, each time) into `~/chat` when you open it, with the home
 folder's memory notes shared. Trust `~/chat` once and it never asks again.
 Set `CLAUDE_HOME_CHAT=""` to turn this off; nothing happens if `~/chat` doesn't exist.
 
+## Konsole tab titles
+
+On KDE's Konsole, `install.sh` also sets your default profile's tab title to
+the title the program sets (`%w`), so each tab shows the Claude session's name,
+and updates when `/session` switches. The profile is backed up first
+(`*.bak-start-session`). Set `START_SESSION_NO_KONSOLE=1` to skip this.
+
 ## Install
 
 ```bash
