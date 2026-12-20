@@ -12,7 +12,7 @@ Inside Claude (the /session skill passes --skill):
   /session 2                 switch to number 2 straight away
   /session <words> | all     search / list everything
 """
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 from glob import glob
 
 RECENT = 15
@@ -273,6 +273,18 @@ def claude_pid():
     return None
 
 
+def close_claude(pid):
+    """Close Claude and blank its screen, so nothing shows while it shuts down (under a second)."""
+    try:
+        tty = os.readlink(f"/proc/{pid}/fd/1")
+    except OSError:
+        tty = ""
+    wipe = f"; for i in 1 2 3; do printf '\\033[?25l\\033[H\\033[2J' > {tty}; sleep 0.03; done" if re.fullmatch(r"/dev/(pts/|tty)\d+", tty) else ""
+    subprocess.Popen(["sh", "-c", f"kill -TERM {pid}{wipe}"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def skill(args):
     rows = load()
     if not rows:
@@ -285,9 +297,7 @@ def skill(args):
         # Close Claude; the wrapper shows the arrow-key menu, Esc comes back here.
         with open(switch_file, "w") as fh:
             fh.write(f"pick\t{CURRENT}\t{' '.join(args)}\n")
-        subprocess.Popen(["sh", "-c", f"kill -TERM {pid}"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        close_claude(pid)
         print("Opening the session menu …")
         return
     if r is None:
@@ -298,9 +308,7 @@ def skill(args):
         # The claude() wrapper in ~/.bashrc reads this after Claude exits and resumes it.
         with open(switch_file, "w") as fh:
             fh.write(f"{r['cwd'] or os.getcwd()}\t{r['sid']}\n")
-        subprocess.Popen(["sh", "-c", f"kill -TERM {pid}"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        close_claude(pid)
         print(f"Switching to session {r['n']}: {r['title']} …")
         return
     cmd = f"/resume {r['sid']}"
