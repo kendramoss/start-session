@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""List saved Claude Code sessions on this machine and resume one.
+
+In a terminal:
+  claude-sessions            arrow-key menu (type to search, Enter opens)
+  claude-sessions 2          resume number 2 straight away
+  claude-sessions <words>    search titles, first messages and folders
+  claude-sessions all        list every session
+
+Inside Claude (the /session skill passes --skill):
+  /session [words]           close Claude, show the arrow-key menu, open the pick (Esc = back)
+  /session 2                 switch to number 2 straight away
+  /session <words> | all     search / list everything
+"""
+import json, os, subprocess, sys, time
+from glob import glob
+
+RECENT = 15
+SEARCH_MAX = 30
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, ".cache", "claude-sessions.json")
+CURRENT = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+# Claude Code never remembers trust for the home folder, so home sessions are
+# copied into this folder (trusted once) when opened. Set CLAUDE_HOME_CHAT="" to turn off.
+CHAT = os.environ.get("CLAUDE_HOME_CHAT", os.path.join(HOME, "chat"))
+PROJECTS = os.path.join(HOME, ".claude", "projects")
+
+
+def project_dir(path):
+    return os.path.join(PROJECTS, "".join(c if c.isalnum() else "-" for c in path))
+
+
+def to_chat(r):
+    """If r ran in the home folder, copy it (fresh) into the chat folder and open it there."""
+    if not CHAT or r["cwd"] != HOME or not os.path.isdir(CHAT):
+        return r
+    src_dir, dst_dir = project_dir(HOME), project_dir(CHAT)
+    src = os.path.join(src_dir, r["sid"] + ".jsonl")
+    dst = os.path.join(dst_dir, r["sid"] + ".jsonl")
+    if not os.path.exists(src):
+        return r
+    os.makedirs(dst_dir, exist_ok=True)
+    mem = os.path.join(dst_dir, "memory")  # share the home folder's memory notes
+    if not os.path.lexists(mem) and os.path.isdir(os.path.join(src_dir, "memory")):
+        os.symlink(os.path.join(src_dir, "memory"), mem)
+    if not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst):
+        old, new = f'"cwd":"{HOME}"', f'"cwd":"{CHAT}"'
+        tmp = dst + ".tmp"
+        with open(src, errors="surrogateescape") as fi, open(tmp, "w", errors="surrogateescape") as fo:
+            for line in fi:
+                fo.write(line.replace(old, new))
+        os.chmod(tmp, 0o600)
+        st = os.stat(src)
+        os.utime(tmp, (st.st_atime, st.st_mtime))  # keep its place in the list
+        os.replace(tmp, dst)
+        extra = os.path.join(src_dir, r["sid"])  # tool results etc.
+        if os.path.isdir(extra):
+            os.makedirs(os.path.join(dst_dir, r["sid"]), exist_ok=True)
+            subprocess.run(["cp", "-a", extra + "/.", os.path.join(dst_dir, r["sid"]) + "/"],
+                           check=False)
+    return dict(r, cwd=CHAT)
+
+
+def scan(path):
+    title = first = cwd = None
+    msgs = 0
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            cwd = cwd or d.get("cwd")
+            t = d.get("type")
+            if t in ("custom-title", "ai-title"):
+                title = d.get("customTitle") or d.get("aiTitle") or title
+            elif t == "user" and not d.get("isMeta"):
+                c = d.get("message", {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text", "") for x in c
+                                 if isinstance(x, dict) and x.get("type") == "text")
+                if c and not c.startswith("<"):
+                    msgs += 1
+                    first = first or c
+    first = " ".join((first or "").split())
+    return {"title": title or first[:70], "first": first[:300], "msgs": msgs, "cwd": cwd}
+
+
+def load():
+    """Every session with at least one real message, newest first. Cached by mtime+size."""
+    try:
+        with open(CACHE) as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        cache = {}
+    fresh, rows = {}, []
+    for path in glob(os.path.join(HOME, ".claude/projects/*/*.jsonl")):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        key = f"{st.st_mtime}:{st.st_size}"
+        hit = cache.get(path)
+        info = hit["info"] if hit and hit["key"] == key else scan(path)
+        fresh[path] = {"key": key, "info": info}
+        sid = os.path.basename(path)[:-6]
+        if info["msgs"] and sid != CURRENT:
+            rows.append(dict(info, sid=sid, mtime=st.st_mtime))
+    # A session copied into the chat folder shows once: the newest copy, the chat one on a tie.
+    best = {}
+    for r in rows:
+        b = best.get(r["sid"])
+        if not b or (r["mtime"], r["cwd"] != HOME) > (b["mtime"], b["cwd"] != HOME):
+            best[r["sid"]] = r
+    rows = list(best.values())
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        with open(CACHE, "w") as fh:
+            json.dump(fresh, fh)
+    except OSError:
+        pass
+    rows.sort(key=lambda r: r["mtime"], reverse=True)
+    for i, r in enumerate(rows, 1):
+        r["n"] = i  # numbers stay the same whether you search or not
+    return rows
+
+
+def short(path):
+    return "~" + path[len(HOME):] if path and path.startswith(HOME) else (path or "?")
+
+
+def show(rows, total, heading):
+    print(heading)
+    here = os.getcwd()
+    for r in rows:
+        when = time.strftime("%a %d %b %H:%M", time.localtime(r["mtime"]))
+        where = "" if r["cwd"] == here else f"  [{short(r['cwd'])}]"
+        print(f"{r['n']:>4}  {when}  {r['title'][:60]}  ({r['msgs']} msgs){where}")
+    if len(rows) < total:
+        print(f"      … {total - len(rows)} more")
+
+
+def search(rows, words):
+    words = [w.lower() for w in words]
+    hay = lambda r: " ".join([r["title"], r["first"], r["cwd"] or ""]).lower()
+    return [r for r in rows if all(w in hay(r) for w in words)]
+
+
+def pick(rows, arg):
+    """A list number, or the start of a session id."""
+    if arg.isdigit():
+        n = int(arg)
+        return next((r for r in rows if r["n"] == n), None)
+    if len(arg) >= 6:
+        hits = [r for r in rows if r["sid"].startswith(arg)]
+        return hits[0] if len(hits) == 1 else None
+    return None
+
+
+def list_for(rows, args, tip):
+    if args == ["all"]:
+        show(rows, len(rows), f"All {len(rows)} sessions, newest first:")
+    elif args:
+        hits = search(rows, args)
+        if not hits:
+            print(f"No session matches \"{' '.join(args)}\".")
+            return
+        show(hits[:SEARCH_MAX], len(hits), f"{len(hits)} match \"{' '.join(args)}\":")
+    else:
+        show(rows[:RECENT], len(rows), f"Recent sessions ({len(rows)} in all):")
+    print("\n" + tip)
+
+
+def menu(rows, query=""):
+    """Arrow-key picker. Returns the chosen row, "back" (Esc) or None (Ctrl+C)."""
+    import curses
+    os.environ.setdefault("ESCDELAY", "25")
+    here = os.getcwd()
+
+    def ui(scr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        q, sel, top = query, 0, 0
+        while True:
+            hits = search(rows, q.split()) if q.strip() else rows
+            sel = max(0, min(sel, len(hits) - 1))
+            h, w = scr.getmaxyx()
+            body = max(1, h - 4)
+            top = min(max(top, sel - body + 1), sel)
+            scr.erase()
+            scr.addnstr(0, 0, f"Sessions ({len(hits)} of {len(rows)})   Search: {q}_", w - 1, curses.A_BOLD)
+            for i, r in enumerate(hits[top:top + body]):
+                when = time.strftime("%a %d %b %H:%M", time.localtime(r["mtime"]))
+                where = "" if r["cwd"] == here else f"  [{short(r['cwd'])}]"
+                line = f" {when}  {r['title']}  ({r['msgs']} msgs){where}"
+                scr.addnstr(1 + i, 0, line.ljust(w - 1), w - 1,
+                            curses.A_REVERSE if top + i == sel else 0)
+            if not hits:
+                scr.addnstr(1, 1, "No matches.", w - 2)
+            scr.addnstr(h - 1, 0, "↑↓ move   Enter open   type to search   Esc back   Ctrl+C quit", w - 1, curses.A_DIM)
+            scr.refresh()
+            k = scr.get_wch()
+            if k in ("\n", "\r", curses.KEY_ENTER):
+                if hits:
+                    return hits[sel]
+            elif k == "\x1b":
+                # A bare Esc goes back; Esc [ A / Esc O B etc. are arrow keys the terminal sent raw.
+                scr.nodelay(True)
+                try:
+                    seq = scr.get_wch() + scr.get_wch()
+                except curses.error:
+                    seq = ""
+                scr.nodelay(False)
+                if not seq:
+                    return "back"
+                sel += {"A": -1, "B": 1}.get(seq[-1:], 0)
+            elif k == curses.KEY_UP:
+                sel -= 1
+            elif k == curses.KEY_DOWN:
+                sel += 1
+            elif k == curses.KEY_PPAGE:
+                sel -= body
+            elif k == curses.KEY_NPAGE:
+                sel += body
+            elif k == curses.KEY_HOME:
+                sel = 0
+            elif k == curses.KEY_END:
+                sel = len(hits) - 1
+            elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                q, sel = q[:-1], 0
+            elif isinstance(k, str) and k.isprintable():
+                q, sel = q + k, 0
+
+    try:
+        return curses.wrapper(ui)
+    except KeyboardInterrupt:
+        return None
+
+
+def pick_mode(out, back, query):
+    """Run from the claude() wrapper: show the menu, write "cwd<TAB>sid" for it to open."""
+    global CURRENT
+    CURRENT = ""  # the session we came from must be found, to go back to it
+    rows = load()
+    prev = next((r for r in rows if r["sid"] == back), None)
+    others = [r for r in rows if r["sid"] != back]
+    for i, r in enumerate(others, 1):
+        r["n"] = i
+    choice = menu(others, query) if others else "back"
+    if choice == "back":
+        choice = prev
+    if choice:
+        choice = to_chat(choice)
+        with open(out, "w") as fh:
+            fh.write(f"{choice['cwd'] or os.getcwd()}\t{choice['sid']}\n")
+
+
+def claude_pid():
+    """The Claude process this runs under: CLAUDE_PID, else the nearest parent named claude."""
+    pid = os.environ.get("CLAUDE_PID")
+    if pid and pid.isdigit():
+        return int(pid)
+    pid = os.getppid()
+    while pid > 1:
+        try:
+            with open(f"/proc/{pid}/comm") as fh:
+                if fh.read().strip() == "claude":
+                    return pid
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def skill(args):
+    rows = load()
+    if not rows:
+        print("No other saved sessions found.")
+        return
+    r = pick(rows, args[0]) if len(args) == 1 else None
+    switch_file = os.environ.get("CLAUDE_SWITCH_FILE")
+    pid = claude_pid()
+    if r is None and switch_file and pid and args != ["all"]:
+        # Close Claude; the wrapper shows the arrow-key menu, Esc comes back here.
+        with open(switch_file, "w") as fh:
+            fh.write(f"pick\t{CURRENT}\t{' '.join(args)}\n")
+        subprocess.Popen(["sh", "-c", f"sleep 0.5; kill -TERM {pid}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        print("Opening the session menu …")
+        return
+    if r is None:
+        list_for(rows, args, "Switch: /session <number>   Search: /session <words>   Everything: /session all")
+        return
+    r = to_chat(r)
+    if switch_file and pid:
+        # The claude() wrapper in ~/.bashrc reads this after Claude exits and resumes it.
+        with open(switch_file, "w") as fh:
+            fh.write(f"{r['cwd'] or os.getcwd()}\t{r['sid']}\n")
+        subprocess.Popen(["sh", "-c", f"sleep 1; kill -TERM {pid}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        print(f"Switching to session {r['n']}: {r['title']} …")
+        return
+    cmd = f"/resume {r['sid']}"
+    try:
+        subprocess.run(["wl-copy", cmd], check=True, timeout=3)
+        copied = True
+    except Exception:
+        copied = False
+    print(f"Session {r['n']}: {r['title']}")
+    if copied:
+        print("Copied to clipboard. Paste it (Ctrl+Shift+V) and press Enter to switch:")
+    else:
+        print("Type this and press Enter to switch:")
+    print(f"\n    {cmd}\n")
+    print("(Open a new terminal and /session will switch for you.)")
+    if r["cwd"] and r["cwd"] != os.getcwd():
+        print(f"It ran in {short(r['cwd'])}. If /resume can't find it, /exit and run:")
+        print(f"    cd {r['cwd']} && claude --resume {r['sid']}")
+
+
+def terminal(args):
+    rows = load()
+    if not rows:
+        sys.exit("No saved sessions found.")
+    r = pick(rows, args[0]) if len(args) == 1 else None
+    if r is None:
+        r = menu(rows, " ".join(args))
+        if not isinstance(r, dict):
+            return
+    r = to_chat(r)
+    if r["cwd"] and os.path.isdir(r["cwd"]):
+        os.chdir(r["cwd"])
+    os.execvp("claude", ["claude", "--resume", r["sid"]])
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if argv[:1] == ["--pick"]:  # --pick OUTFILE BACK_SID [query]
+        pick_mode(argv[1], argv[2] if len(argv) > 2 else "", " ".join(argv[3:]))
+    elif argv[:1] == ["--skill"]:
+        skill(" ".join(argv[1:]).split())
+    elif argv[:1] == ["--list"]:  # old flag
+        list_for(load(), argv[1:], "Resume: claude-sessions <number>")
+    else:
+        terminal(argv)
